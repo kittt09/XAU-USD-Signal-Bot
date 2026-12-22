@@ -1,3 +1,4 @@
+import json
 import os
 import requests
 import time
@@ -16,7 +17,7 @@ CAPITAL      = 200
 RISK_PERCENT = 0.05
 RISK_AMOUNT  = CAPITAL * RISK_PERCENT   # $10
 
-MAX_TRADES_PER_DAY = 3
+MAX_TRADES_PER_DAY = int(os.environ.get("MAX_SIGNALS_PER_DAY", "6"))
 MIN_CONFIDENCE     = 65
 MIN_SL_DOLLARS     = 3.0
 MAX_SL_DOLLARS     = 20.0
@@ -36,18 +37,57 @@ trades_today          = 0
 last_trade_date       = None
 last_signal_direction = None
 last_signal_time      = 0
+open_trades           = []   # signals still waiting to hit TP or SL
+wins                  = 0
+losses                = 0
+last_check_ts         = 0    # last time open trades were compared with prices
+
+# Saved to disk so a restart does not forget open trades. On Railway the disk is
+# wiped on every deploy unless a Volume is attached; its path is picked up here.
+STATE_FILE = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "bot_state.json")
+STATE_KEYS = ["trades_today", "last_trade_date", "last_signal_direction",
+              "last_signal_time", "open_trades", "wins", "losses", "last_check_ts"]
+
+def save_state():
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({k: globals()[k] for k in STATE_KEYS}, f)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        print(f"State save error: {e}")
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        print(f"State load error: {e}")
+        return
+    for k in STATE_KEYS:
+        if k in data:
+            globals()[k] = data[k]
+    print(f"State restored: {len(open_trades)} open trade(s), {wins}W/{losses}L")
 
 # ============================================
 # TELEGRAM
 # ============================================
-def send_telegram(message):
+def send_telegram(message, reply_to=None):
+    """Returns the Telegram message id, or None if it was not delivered."""
     url     = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
+    if reply_to:
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     try:
         r = requests.post(url, json=payload, timeout=10)
         print(f"Telegram: {r.status_code}")
+        if r.status_code == 200:
+            return r.json()["result"]["message_id"]
     except Exception as e:
         print(f"Telegram error: {e}")
+    return None
 
 # ============================================
 # FETCH CANDLES
@@ -56,7 +96,8 @@ def get_candles(interval="5min", outputsize=100):
     url    = "https://api.twelvedata.com/time_series"
     params = {
         "symbol": SYMBOL, "interval": interval,
-        "outputsize": outputsize, "apikey": TWELVEDATA_API_KEY, "format": "JSON"
+        "outputsize": outputsize, "apikey": TWELVEDATA_API_KEY, "format": "JSON",
+        "timezone": "UTC"
     }
     try:
         r    = requests.get(url, params=params, timeout=15)
@@ -636,9 +677,85 @@ def send_signal(sig):
 🕐 {now_ist}
 ⚠️ <i>Max {MAX_TRADES_PER_DAY} signals/day. Verify spread before acting.</i>"""
 
-    send_telegram(msg)
+    message_id = send_telegram(msg)
+    if message_id is None:
+        print("Signal not delivered — not counted or tracked.")
+        return None
     print(f"✅ Signal: {sig['signal']} @ {sig['price']} | "
           f"Conf: {sig['confidence']}% | Risk: ${sig['potential_loss']:.2f}")
+    return {
+        "signal": sig["signal"], "entry": sig["price"],
+        "sl": round(sl_price, 2), "tp": round(tp_price, 2),
+        "message_id": message_id
+    }
+
+# ============================================
+# TRACK OPEN TRADES (TP / SL)
+# ============================================
+def check_trade(trade, candles):
+    """
+    Returns "WIN", "LOSS" or None (still open).
+    If one candle touches both levels the order is unknown, so it counts as a loss.
+    """
+    is_long = trade["signal"] == "LONG"
+    for c in candles:
+        if c["time"] < trade["candle_time"]:
+            continue
+        high, low = c["high"], c["low"]
+        if c["time"] == trade["candle_time"]:
+            # Entry candle: ignore highs/lows made before the signal was sent
+            if high <= trade["candle_high"]:
+                high = trade["entry"]
+            if low >= trade["candle_low"]:
+                low = trade["entry"]
+        hit_sl = low <= trade["sl"] if is_long else high >= trade["sl"]
+        hit_tp = high >= trade["tp"] if is_long else low <= trade["tp"]
+        if hit_sl:
+            return "LOSS"
+        if hit_tp:
+            return "WIN"
+    return None
+
+def update_open_trades(candles):
+    global open_trades, wins, losses, last_check_ts
+    still_open  = []
+    undelivered = False
+    for trade in open_trades:
+        result = check_trade(trade, candles)
+        if result is None:
+            still_open.append(trade)
+            continue
+        won      = result == "WIN"
+        w, l     = wins + won, losses + (not won)
+        exit_px  = trade["tp"] if won else trade["sl"]
+        side     = "LONG (BUY)" if trade["signal"] == "LONG" else "SHORT (SELL)"
+        title    = "✅ <b>TAKE PROFIT HIT — TRADE WON</b>" if won else "❌ <b>STOP LOSS HIT — TRADE LOST</b>"
+        paper    = "🧪 <i>Paper result — not a real trade</i>\n" if PAPER_MODE else ""
+        sent = send_telegram(
+            f"{title}\n{paper}\n"
+            f"📊 <b>XAUUSD {side}</b>\n"
+            f"💰 <b>Entry:</b> {trade['entry']:.2f}\n"
+            f"🏁 <b>Exit:</b> {exit_px:.2f} ({'+' if won else '-'}${abs(exit_px - trade['entry']):.2f} move)\n\n"
+            f"📒 <b>Record:</b> {w} won / {l} lost ({w / (w + l) * 100:.0f}% win rate)",
+            reply_to=trade["message_id"]
+        )
+        if sent is None:
+            still_open.append(trade)   # not delivered — try again next check
+            undelivered = True
+            continue
+        wins, losses = w, l
+        print(f"Trade closed: {result} {trade['signal']} @ {trade['entry']}")
+    open_trades = still_open
+    if not undelivered:
+        last_check_ts = time.time()
+    save_state()
+
+def candles_needed():
+    """100 normally; more if open trades went unchecked for a while (e.g. downtime)."""
+    if not open_trades:
+        return 100
+    missed = int((time.time() - last_check_ts) / 300) + 10
+    return min(max(100, missed), 5000)
 
 # ============================================
 # SESSION LABEL
@@ -654,8 +771,9 @@ def get_session():
 # MAIN LOOP
 # ============================================
 def main():
-    global trades_today, last_trade_date, last_signal_direction, last_signal_time
+    global trades_today, last_trade_date, last_signal_direction, last_signal_time, last_check_ts
 
+    load_state()
     print("🚀 XAUUSD SMC Bot Starting...")
     print(f"Capital: ${CAPITAL} | Risk/trade: ${RISK_AMOUNT:.2f} | "
           f"Min Confidence: {MIN_CONFIDENCE}%")
@@ -676,40 +794,51 @@ def main():
     while True:
         try:
             now   = datetime.now(IST)
-            today = date.today()
+            today = date.today().isoformat()
 
             if last_trade_date != today:
                 trades_today = 0
                 last_trade_date = today
                 last_signal_direction = None
+                save_state()
                 print(f"\n📅 New day: {today}")
                 send_telegram(f"📅 <b>New Day: {today}</b>\nSignals remaining: {MAX_TRADES_PER_DAY}")
 
             session = get_session()
             print(f"\n[{now.strftime('%H:%M')}] {session} | "
-                  f"Signals: {trades_today}/{MAX_TRADES_PER_DAY}")
+                  f"Signals: {trades_today}/{MAX_TRADES_PER_DAY} | Open trades: {len(open_trades)}")
 
-            if trades_today >= MAX_TRADES_PER_DAY:
+            # Open trades are followed even on weekends / after the daily limit
+            if not open_trades and trades_today >= MAX_TRADES_PER_DAY:
                 print("Daily limit reached. Sleeping 1hr...")
                 time.sleep(3600)
                 continue
 
-            if now.weekday() >= 5:
+            if not open_trades and now.weekday() >= 5:
                 print("Weekend. Sleeping 1hr...")
                 time.sleep(3600)
                 continue
 
             print("Fetching candles...")
-            candles_5m = get_candles("5min", 100)
-            time.sleep(3)
-            candles_15m = get_candles("15min", 100)
-
-            if not candles_5m or not candles_15m:
+            candles_5m = get_candles("5min", candles_needed())
+            if not candles_5m:
                 print("Fetch failed. Retry in 2min...")
                 time.sleep(120)
                 continue
 
-            sig = generate_signal(candles_5m, candles_15m)
+            if open_trades:
+                update_open_trades(candles_5m)
+            candles_5m = candles_5m[-100:]
+
+            sig = None
+            if trades_today < MAX_TRADES_PER_DAY and now.weekday() < 5:
+                time.sleep(3)
+                candles_15m = get_candles("15min", 100)
+                if not candles_15m:
+                    print("Fetch failed. Retry in 2min...")
+                    time.sleep(120)
+                    continue
+                sig = generate_signal(candles_5m, candles_15m)
 
             if sig:
                 now_ts = time.time()
@@ -717,16 +846,25 @@ def main():
                         now_ts - last_signal_time < 2700):
                     print("Same direction within 45min — skipping.")
                 else:
-                    send_signal(sig)
-                    trades_today         += 1
-                    last_signal_time      = now_ts
-                    last_signal_direction = sig["signal"]
-                    if trades_today >= MAX_TRADES_PER_DAY:
-                        send_telegram(
-                            f"🔴 <b>Daily Limit Reached</b>\n"
-                            f"{MAX_TRADES_PER_DAY}/{MAX_TRADES_PER_DAY} signals sent.\n"
-                            f"Resuming tomorrow."
-                        )
+                    trade = send_signal(sig)
+                    if trade:
+                        entry_candle = candles_5m[-1]
+                        trade["candle_time"] = entry_candle["time"]
+                        trade["candle_high"] = entry_candle["high"]
+                        trade["candle_low"]  = entry_candle["low"]
+                        if not open_trades:
+                            last_check_ts = now_ts
+                        open_trades.append(trade)
+                        trades_today         += 1
+                        last_signal_time      = now_ts
+                        last_signal_direction = sig["signal"]
+                        save_state()
+                        if trades_today >= MAX_TRADES_PER_DAY:
+                            send_telegram(
+                                f"🔴 <b>Daily Limit Reached</b>\n"
+                                f"{MAX_TRADES_PER_DAY}/{MAX_TRADES_PER_DAY} signals sent.\n"
+                                f"New signals resume tomorrow. Open trades are still tracked."
+                            )
             else:
                 print("No signal. Waiting...")
 

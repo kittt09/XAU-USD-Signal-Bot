@@ -2,7 +2,7 @@ import json
 import os
 import requests
 import time
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 import pytz
 
 # ============================================
@@ -40,13 +40,15 @@ last_signal_time      = 0
 open_trades           = []   # signals still waiting to hit TP or SL
 wins                  = 0
 losses                = 0
+record_corrected      = False  # see correct_record()
 last_check_ts         = 0    # last time open trades were compared with prices
 
 # Saved to disk so a restart does not forget open trades. On Railway the disk is
 # wiped on every deploy unless a Volume is attached; its path is picked up here.
 STATE_FILE = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "bot_state.json")
 STATE_KEYS = ["trades_today", "last_trade_date", "last_signal_direction",
-              "last_signal_time", "open_trades", "wins", "losses", "last_check_ts"]
+              "last_signal_time", "open_trades", "wins", "losses", "last_check_ts",
+              "record_corrected"]
 
 def save_state():
     try:
@@ -69,7 +71,26 @@ def load_state():
     for k in STATE_KEYS:
         if k in data:
             globals()[k] = data[k]
+    for t in open_trades:   # trades saved by the previous version
+        t.setdefault("sent_at", datetime.strptime(t["candle_time"], "%Y-%m-%d %H:%M:%S")
+                     .replace(tzinfo=timezone.utc).timestamp())
     print(f"State restored: {len(open_trades)} open trade(s), {wins}W/{losses}L")
+
+def correct_record():
+    """
+    One-time fix: the 22 Dec 2026 SHORT from 3600.59 reached take profit but was
+    announced as a loss. Turns that loss into a win, or adds the win if the saved
+    record was wiped by a deploy.
+    """
+    global wins, losses, record_corrected
+    if record_corrected:
+        return
+    if losses > 0:
+        losses -= 1
+    wins += 1
+    record_corrected = True
+    save_state()
+    print(f"Record corrected: {wins}W/{losses}L")
 
 # ============================================
 # TELEGRAM
@@ -686,7 +707,7 @@ def send_signal(sig):
     return {
         "signal": sig["signal"], "entry": sig["price"],
         "sl": round(sl_price, 2), "tp": round(tp_price, 2),
-        "message_id": message_id
+        "message_id": message_id, "sent_at": time.time()
     }
 
 # ============================================
@@ -716,15 +737,49 @@ def check_trade(trade, candles):
             return "WIN"
     return None
 
+def confirm_with_1m(trade):
+    """
+    A 5M candle can touch both levels without showing which came first, so replay
+    the trade on 1M candles. Returns (result, candle); result None = not confirmed.
+    Raises RuntimeError if the 1M prices could not be fetched.
+    """
+    sent_at = trade["sent_at"]
+    # Start at the minute the signal was sent, or the next one if it was well under way
+    start   = sent_at - sent_at % 60 + (60 if sent_at % 60 > 15 else 0)
+    minutes = int((time.time() - start) / 60) + 10
+    candles = get_candles("1min", min(max(minutes, 30), 5000))
+    if not candles:
+        raise RuntimeError("1M prices unavailable")
+    since   = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    replay  = dict(trade, candle_time="")   # no entry-candle handling needed here
+    for c in candles:
+        if c["time"] >= since:
+            result = check_trade(replay, [c])
+            if result:
+                return result, c
+    return None, None
+
 def update_open_trades(candles):
     global open_trades, wins, losses, last_check_ts
     still_open  = []
     undelivered = False
     for trade in open_trades:
-        result = check_trade(trade, candles)
-        if result is None:
+        if check_trade(trade, candles) is None:
             still_open.append(trade)
             continue
+        try:
+            result, hit = confirm_with_1m(trade)
+        except RuntimeError as e:
+            print(f"Result check postponed: {e}")
+            still_open.append(trade)
+            undelivered = True
+            continue
+        if result is None:
+            print("5M candle touched a level but 1M prices do not confirm it — still open.")
+            still_open.append(trade)
+            continue
+        print(f"Hit confirmed: {result} on 1M candle {hit['time']} UTC "
+              f"high={hit['high']} low={hit['low']} | SL={trade['sl']} TP={trade['tp']}")
         won      = result == "WIN"
         w, l     = wins + won, losses + (not won)
         exit_px  = trade["tp"] if won else trade["sl"]
@@ -735,7 +790,8 @@ def update_open_trades(candles):
             f"{title}\n{paper}\n"
             f"📊 <b>XAUUSD {side}</b>\n"
             f"💰 <b>Entry:</b> {trade['entry']:.2f}\n"
-            f"🏁 <b>Exit:</b> {exit_px:.2f} ({'+' if won else '-'}${abs(exit_px - trade['entry']):.2f} move)\n\n"
+            f"🏁 <b>Exit:</b> {exit_px:.2f} ({'+' if won else '-'}${abs(exit_px - trade['entry']):.2f} move)\n"
+            f"🕐 <b>Hit at:</b> {hit['time'][11:16]} UTC (1M high {hit['high']:.2f} / low {hit['low']:.2f})\n\n"
             f"📒 <b>Record:</b> {w} won / {l} lost ({w / (w + l) * 100:.0f}% win rate)",
             reply_to=trade["message_id"]
         )
@@ -774,6 +830,7 @@ def main():
     global trades_today, last_trade_date, last_signal_direction, last_signal_time, last_check_ts
 
     load_state()
+    correct_record()
     print("🚀 XAUUSD SMC Bot Starting...")
     print(f"Capital: ${CAPITAL} | Risk/trade: ${RISK_AMOUNT:.2f} | "
           f"Min Confidence: {MIN_CONFIDENCE}%")
@@ -787,7 +844,8 @@ def main():
         f"Capital: ${CAPITAL} | Risk/trade: ${RISK_AMOUNT:.2f}\n"
         f"Min Confidence: {MIN_CONFIDENCE}%\n"
         f"Max Signals/Day: {MAX_TRADES_PER_DAY}\n"
-        f"Timeframes: 5M + 15M\n\n"
+        f"Timeframes: 5M + 15M\n"
+        f"📒 Record: {wins} won / {losses} lost\n\n"
         f"Scanning every 5 minutes ⚔️"
     )
 

@@ -17,7 +17,7 @@ CAPITAL      = float(os.environ.get("CAPITAL", "200"))            # account bala
 RISK_PERCENT = float(os.environ.get("RISK_PERCENT", "2")) / 100   # 2 means 2% per trade
 RISK_AMOUNT  = CAPITAL * RISK_PERCENT
 
-MAX_TRADES_PER_DAY = int(os.environ.get("MAX_SIGNALS_PER_DAY", "6"))
+MAX_TRADES_PER_DAY = int(os.environ.get("MAX_SIGNALS_PER_DAY", "20"))
 MIN_CONFIDENCE     = 65
 MIN_SL_DOLLARS     = 3.0
 MAX_SL_DOLLARS     = 20.0
@@ -815,7 +815,8 @@ def process_trade(trade, candles):
             if send_telegram(
                 f"🎯 <b>TP1 HIT — HALF CLOSED</b>\n{paper}\n{head}"
                 f"🏁 <b>TP1:</b> {trade['tp1']:.2f}\n{hit_text(tp1_candle)}\n\n"
-                f"🛡 Stop moves to entry ({trade['entry']:.2f}). Rest runs to TP2 ({trade['tp2']:.2f}).",
+                f"⚠️ <b>REMINDER: MOVE YOUR STOP LOSS TO BREAKEVEN ({trade['entry']:.2f}) NOW</b>\n"
+                f"Rest runs to TP2 ({trade['tp2']:.2f}). If price is already back at entry, close the rest.",
                 reply_to=trade["message_id"]
             ) is None:
                 return False

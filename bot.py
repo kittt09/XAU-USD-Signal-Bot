@@ -22,6 +22,9 @@ MIN_CONFIDENCE     = 65
 PIP                = 0.10                    # 1 pip on gold = $0.10
 SL_PIPS            = 50                      # fixed stop loss
 TP_PIPS            = [30, 60, 90, 120, 150]  # fixed targets, an equal part closes at each
+PULLBACK_RANGES    = 1.0       # limit order this many average 5M candle ranges away from price
+ORDER_MINUTES      = 60        # cancel the limit order if it has not filled by then
+TRADING_HOURS_UTC  = (12, 16)  # new signals only from 12:00 to 16:00 UTC (London/New York)
 MIN_FVG_SIZE       = 1.50   # minimum FVG gap in dollars to count
 EQUAL_LEVEL_TOL    = 0.30   # dollars — how close two highs/lows must be to count as "equal"
 IST                = pytz.timezone('Asia/Kolkata')
@@ -43,13 +46,15 @@ wins                  = 0
 losses                = 0
 partials              = 0    # reached at least TP1, then the rest closed at entry
 net_r                 = 0.0  # total result in R (1R = the amount risked on a trade)
-old_record            = {"wins": 0, "partials": 0, "losses": 0, "net_r": 0.0}  # before fixed 5-TP levels
+old_record            = {"wins": 0, "partials": 0, "losses": 0, "net_r": 0.0}  # versions before pullback entries
+state_version         = 0
 
 # Saved to disk so a restart does not forget open trades. On Railway the disk is
 # wiped on every deploy unless a Volume is attached; its path is picked up here.
 STATE_FILE = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "bot_state.json")
 STATE_KEYS = ["trades_today", "last_trade_date", "last_signal_direction",
-              "last_signal_time", "open_trades", "wins", "losses", "partials", "net_r", "old_record"]
+              "last_signal_time", "open_trades", "wins", "losses", "partials", "net_r", "old_record", "state_version"]
+STATE_VERSION = 3   # raise this to start a new record; the current one moves to old_record
 
 def save_state():
     try:
@@ -61,14 +66,15 @@ def save_state():
         print(f"State save error: {e}")
 
 def load_state():
-    global wins, losses, partials, net_r, old_record
+    global wins, losses, partials, net_r, old_record, state_version
+    state_version = STATE_VERSION
     try:
         with open(STATE_FILE) as f:
             data = json.load(f)
     except FileNotFoundError:
-        # No saved record (disk wiped by a deploy): keep the two trades closed on
-        # 22 Dec 2026, one win (+2R) and one loss (-1R), in the old record
-        old_record = {"wins": 1, "partials": 0, "losses": 1, "net_r": 1.0}
+        # No saved record (disk wiped by a deploy): keep the last known result of the
+        # earlier versions, 22 Dec 2026
+        old_record = {"wins": 1, "partials": 0, "losses": 4, "net_r": -2.0}
         return
     except (OSError, ValueError) as e:
         print(f"State load error: {e}")
@@ -76,16 +82,16 @@ def load_state():
     for k in STATE_KEYS:
         if k in data:
             globals()[k] = data[k]
-    if "old_record" not in data:    # first start with fixed levels: begin a separate record
-        old_record = {"wins": wins, "partials": partials, "losses": losses, "net_r": net_r}
+    if data.get("state_version", 0) < STATE_VERSION:
+        prev = data.get("old_record", {"wins": 0, "partials": 0, "losses": 0, "net_r": 0.0})
+        old_record = {"wins": prev["wins"] + wins, "partials": prev["partials"] + partials,
+                      "losses": prev["losses"] + losses, "net_r": round(prev["net_r"] + net_r, 2)}
         wins, partials, losses, net_r = 0, 0, 0, 0.0
-    for t in open_trades:
-        if "tps" not in t:          # sent with one or two TPs: keep that plan
-            tp1, tp2, tp1_at = t.pop("tp1"), t.pop("tp2"), t.pop("tp1_at")
-            t["tps"]     = [tp2] if tp1 is None else [tp1, tp2]
-            t["hits"]    = 0 if tp1_at is None else 1
-            t["last_tp"] = tp1_at
-            t["old"]     = True
+        for t in open_trades:       # market entries sent by the earlier versions
+            sent = t["sent_at"]
+            t["filled_at"] = sent - sent % 60 + (60 if sent % 60 > 15 else 0)
+            t["old"]       = True
+        state_version = STATE_VERSION
     print(f"State restored: {len(open_trades)} open trade(s), {record_text()}")
 
 def format_record(w, p, l, r):
@@ -454,6 +460,15 @@ def calculate_rsi(candles, period=14):
         return 100
     return round(100 - (100 / (1 + avg_g / avg_l)), 2)
 
+def average_range(candles, period=14):
+    """Average true range of the last candles, in dollars."""
+    pairs = list(zip(candles[-period-1:-1], candles[-period:]))
+    return sum(max(c["high"] - c["low"], abs(c["high"] - p["close"]), abs(c["low"] - p["close"]))
+               for p, c in pairs) / len(pairs)
+
+def in_trading_hours():
+    return TRADING_HOURS_UTC[0] <= time.gmtime(time.time()).tm_hour < TRADING_HOURS_UTC[1]
+
 # ============================================
 # CALCULATE LOTS
 # ============================================
@@ -612,6 +627,7 @@ def generate_signal(candles_5m, candles_15m):
     return {
         "signal":        signal,
         "price":         curr_price,
+        "pullback":      round(average_range(candles_5m) * PULLBACK_RANGES, 2),
         "sl_dollars":    round(sl_dollars, 2),
         "lots":          lots,
         "potential_loss": actual_risk,
@@ -641,8 +657,11 @@ def send_signal(sig):
     emoji     = "📈" if sig["signal"] == "LONG" else "📉"
 
     sign     = 1 if sig["signal"] == "LONG" else -1
-    sl_price = sig["price"] - sign * SL_PIPS * PIP
-    tps      = [round(sig["price"] + sign * pips * PIP, 2) for pips in TP_PIPS]
+    entry    = round(sig["price"] - sign * sig["pullback"], 2)
+    expires  = time.time() // 300 * 300 + ORDER_MINUTES * 60
+    order    = "BUY LIMIT" if sign > 0 else "SELL LIMIT"
+    sl_price = entry - sign * SL_PIPS * PIP
+    tps      = [round(entry + sign * pips * PIP, 2) for pips in TP_PIPS]
     tp_lines = "\n".join(f"🎯 <b>TP{i}:</b> {tp:.2f} ({pips} pips)"
                          for i, (tp, pips) in enumerate(zip(tps, TP_PIPS), 1))
     n = len(TP_PIPS)
@@ -670,10 +689,12 @@ def send_signal(sig):
     elif sig["swept_low"]:
         liq_text = "💧 <b>Liquidity:</b> Equal Lows swept (stop hunt confirmed)\n"
 
-    msg = f"""{mode_banner}⚔️ <b>XAUUSD SIGNAL</b> {emoji}
+    msg = f"""{mode_banner}⚔️ <b>XAUUSD PENDING ORDER</b> {emoji}
 ━━━━━━━━━━━━━━━━━━━━
 📊 <b>Direction:</b> {direction}
-💰 <b>Entry:</b> {sig["price"]:.2f} (Market)
+⏳ <b>Place {order} at:</b> {entry:.2f}
+📍 <b>Price now:</b> {sig["price"]:.2f} — do not enter at market
+⌛ <b>Cancel if not filled by:</b> {datetime.fromtimestamp(expires, timezone.utc):%H:%M} UTC ({ORDER_MINUTES} min)
 🛑 <b>Stop Loss:</b> {sl_price:.2f} ({SL_PIPS} pips)
 {tp_lines}
 📦 <b>Lots:</b> {sig["lots"]}
@@ -697,10 +718,10 @@ def send_signal(sig):
     if message_id is None:
         print("Signal not delivered — not counted or tracked.")
         return None
-    print(f"✅ Signal: {sig['signal']} @ {sig['price']} | "
+    print(f"✅ Signal: {order} @ {entry} (price {sig['price']}) | "
           f"Conf: {sig['confidence']}% | Risk: ${sig['potential_loss']:.2f}")
     return {
-        "signal": sig["signal"], "entry": sig["price"],
+        "signal": sig["signal"], "entry": entry, "filled_at": None, "expires": expires,
         "sl": round(sl_price, 2), "tps": tps, "hits": 0, "last_tp": None,
         "message_id": message_id, "sent_at": time.time(), "checked": time.time()
     }
@@ -747,6 +768,10 @@ def result_r(trade, hits, result):
 def level_touched(trade, candles):
     """Cheap 5M check, so 1M prices are only requested when something may have happened."""
     is_long = trade["signal"] == "LONG"
+    if trade["filled_at"] is None:
+        return any(candle_ts(c) + 300 > trade["sent_at"] and candle_ts(c) < trade["expires"]
+                   and (c["low"] <= trade["entry"] if is_long else c["high"] >= trade["entry"])
+                   for c in candles)
     stop    = trade["entry"] if trade["hits"] else trade["sl"]
     target  = trade["tps"][trade["hits"]]
     for c in candles:
@@ -761,9 +786,46 @@ def level_touched(trade, candles):
 def replay_start(trade):
     if trade["last_tp"] is not None:
         return trade["last_tp"] + 60
-    # The minute the signal was sent, or the next one if it was well under way
+    if trade["filled_at"] is not None:
+        return trade["filled_at"]
+    # The minute the order was sent, or the next one if it was well under way
     sent = trade["sent_at"]
     return sent - sent % 60 + (60 if sent % 60 > 15 else 0)
+
+def order_name(trade):
+    return "BUY LIMIT" if trade["signal"] == "LONG" else "SELL LIMIT"
+
+def check_fill(trade, minute_candles):
+    """Announces that the pending order filled. Returns False if it is still pending."""
+    is_long = trade["signal"] == "LONG"
+    start   = replay_start(trade)
+    for c in minute_candles:
+        if start <= candle_ts(c) < trade["expires"] and (
+                c["low"] <= trade["entry"] if is_long else c["high"] >= trade["entry"]):
+            if send_telegram(
+                f"🟦 <b>ORDER FILLED — {order_name(trade)} {trade['entry']:.2f}</b>\n"
+                f"{'🧪 <i>Paper trade — not a real order</i>' if PAPER_MODE else ''}\n\n"
+                f"🛑 <b>Stop Loss:</b> {trade['sl']:.2f}\n🎯 <b>TP1:</b> {trade['tps'][0]:.2f}\n{hit_text(c)}",
+                reply_to=trade["message_id"]
+            ) is None:
+                return False
+            trade["filled_at"] = candle_ts(c)
+            print(f"Order filled: {order_name(trade)} @ {trade['entry']}")
+            return True
+    return False
+
+def order_expired(trade, candles):
+    """True once the order's time is up and prices for its last 5 minutes have arrived."""
+    now = time.time()
+    if trade["filled_at"] is not None or now < trade["expires"]:
+        return False
+    if candle_ts(candles[-1]) < trade["expires"] - 300 and now < trade["expires"] + 900:
+        return False
+    return send_telegram(
+        f"⌛ <b>ORDER EXPIRED — CANCEL {order_name(trade)} {trade['entry']:.2f}</b>\n"
+        f"Price did not pull back within {ORDER_MINUTES} minutes. No trade, not counted in the record.",
+        reply_to=trade["message_id"]
+    ) is not None
 
 def hit_text(c):
     return f"🕐 <b>Hit at:</b> {c['time'][11:16]} UTC (1M high {c['high']:.2f} / low {c['low']:.2f})"
@@ -774,8 +836,16 @@ def tp_names(first, last):
 def process_trade(trade, minute_candles):
     """Announces new TPs / the final result. Returns True once the trade is closed."""
     global wins, losses, partials, net_r, old_record
+    if trade["filled_at"] is None and not check_fill(trade, minute_candles):
+        return False
     start = replay_start(trade)
-    hits, tp_candle, result, hit = replay(trade, [c for c in minute_candles if candle_ts(c) >= start])
+    walk  = [c for c in minute_candles if candle_ts(c) >= start]
+    if walk and candle_ts(walk[0]) == trade["filled_at"] and not trade.get("old"):
+        # In the minute the order filled, a target may have been touched before the fill,
+        # so only the stop counts
+        side_hit = "high" if trade["signal"] == "LONG" else "low"
+        walk[0]  = dict(walk[0], **{side_hit: trade["entry"]})
+    hits, tp_candle, result, hit = replay(trade, walk)
     n     = len(trade["tps"])
     side  = "LONG (BUY)" if trade["signal"] == "LONG" else "SHORT (SELL)"
     paper = "🧪 <i>Paper result — not a real trade</i>\n" if PAPER_MODE else ""
@@ -844,6 +914,9 @@ def update_open_trades(candles):
             minute_candles = finished(minute_candles, 60)
             open_trades = [t for t in open_trades
                            if t not in touched or not process_trade(t, minute_candles)]
+            touched = []
+    # Orders that were touched but could not be checked yet are kept for the next check
+    open_trades = [t for t in open_trades if t in touched or not order_expired(t, candles)]
     save_state()
 
 def candles_needed():
@@ -884,6 +957,8 @@ def main():
         f"Min Confidence: {MIN_CONFIDENCE}%\n"
         f"Max Signals/Day: {MAX_TRADES_PER_DAY}\n"
         f"Timeframes: 5M + 15M\n"
+        f"Entry: pullback limit order, valid {ORDER_MINUTES} min\n"
+        f"New signals: {TRADING_HOURS_UTC[0]}:00-{TRADING_HOURS_UTC[1]}:00 UTC, Mon-Fri\n"
         f"SL {SL_PIPS} pips | TP {' / '.join(map(str, TP_PIPS))} pips\n\n"
         f"📒 Record: {record_text()}\n"
         f"📁 Earlier versions: {old_record_text()}\n\n"
@@ -918,6 +993,11 @@ def main():
                 time.sleep(3600)
                 continue
 
+            if not open_trades and not in_trading_hours():
+                print("Outside trading hours, nothing open.")
+                time.sleep(300 - (time.time() % 300) + 3)
+                continue
+
             print("Fetching candles...")
             candles_5m = get_candles("5min", candles_needed())
             if not candles_5m:
@@ -930,7 +1010,7 @@ def main():
             candles_5m = finished(candles_5m, 300)[-100:]
 
             sig = None
-            if trades_today < MAX_TRADES_PER_DAY and now.weekday() < 5:
+            if trades_today < MAX_TRADES_PER_DAY and now.weekday() < 5 and in_trading_hours():
                 if not candles_5m or time.time() - candle_ts(candles_5m[-1]) > 1200:
                     print("Latest price is old (market closed?) — no new signals.")
                 else:

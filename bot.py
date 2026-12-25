@@ -121,6 +121,30 @@ def send_telegram(message, reply_to=None):
         print(f"Telegram error: {e}")
     return None
 
+def send_photo(png, caption, reply_to=None):
+    """Like send_telegram, with a picture above the text (max 1024 characters)."""
+    url  = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    data = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"}
+    if reply_to:
+        data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+    try:
+        r = requests.post(url, data=data, files={"photo": ("trade.png", png, "image/png")}, timeout=30)
+        print(f"Telegram photo: {r.status_code}")
+        if r.status_code == 200:
+            return r.json()["result"]["message_id"]
+    except Exception as e:
+        print(f"Telegram photo error: {type(e).__name__}")
+    return None
+
+def trade_chart(trade, candles):
+    """PNG of the trade, or None: a chart problem must never stop a trade message."""
+    try:
+        from chart import draw_trade
+        return draw_trade(dict(trade, paper=PAPER_MODE), candles, PIP)
+    except Exception as e:
+        print(f"Chart error: {type(e).__name__}: {e}")
+        return None
+
 # ============================================
 # FETCH CANDLES
 # ============================================
@@ -652,7 +676,7 @@ def generate_signal(candles_5m, candles_15m):
 # ============================================
 # FORMAT & SEND SIGNAL
 # ============================================
-def send_signal(sig):
+def send_signal(sig, candles=None):
     direction = "🟢 LONG (BUY)" if sig["signal"] == "LONG" else "🔴 SHORT (SELL)"
     emoji     = "📈" if sig["signal"] == "LONG" else "📉"
 
@@ -720,11 +744,16 @@ def send_signal(sig):
         return None
     print(f"✅ Signal: {order} @ {entry} (price {sig['price']}) | "
           f"Conf: {sig['confidence']}% | Risk: ${sig['potential_loss']:.2f}")
-    return {
+    trade = {
         "signal": sig["signal"], "entry": entry, "filled_at": None, "expires": expires,
         "sl": round(sl_price, 2), "tps": tps, "hits": 0, "last_tp": None,
         "message_id": message_id, "sent_at": time.time(), "checked": time.time()
     }
+    # The text goes first, so a chart problem can never hold back a signal
+    png = trade_chart(trade, candles) if candles else None
+    if png:
+        send_photo(png, f"📍 <b>{order} {entry:.2f}</b> — waiting for price to reach entry", message_id)
+    return trade
 
 # ============================================
 # TRACK OPEN TRADES (TPs / SL)
@@ -795,19 +824,21 @@ def replay_start(trade):
 def order_name(trade):
     return "BUY LIMIT" if trade["signal"] == "LONG" else "SELL LIMIT"
 
-def check_fill(trade, minute_candles):
+def check_fill(trade, minute_candles, candles):
     """Announces that the pending order filled. Returns False if it is still pending."""
     is_long = trade["signal"] == "LONG"
     start   = replay_start(trade)
     for c in minute_candles:
         if start <= candle_ts(c) < trade["expires"] and (
                 c["low"] <= trade["entry"] if is_long else c["high"] >= trade["entry"]):
-            if send_telegram(
+            text = (
                 f"🟦 <b>ORDER FILLED — {order_name(trade)} {trade['entry']:.2f}</b>\n"
                 f"{'🧪 <i>Paper trade — not a real order</i>' if PAPER_MODE else ''}\n\n"
-                f"🛑 <b>Stop Loss:</b> {trade['sl']:.2f}\n🎯 <b>TP1:</b> {trade['tps'][0]:.2f}\n{hit_text(c)}",
-                reply_to=trade["message_id"]
-            ) is None:
+                f"🛑 <b>Stop Loss:</b> {trade['sl']:.2f}\n🎯 <b>TP1:</b> {trade['tps'][0]:.2f}\n{hit_text(c)}"
+            )
+            png  = trade_chart(dict(trade, filled_at=candle_ts(c)), candles)
+            sent = send_photo(png, text, trade["message_id"]) if png else None
+            if sent is None and send_telegram(text, reply_to=trade["message_id"]) is None:
                 return False
             trade["filled_at"] = candle_ts(c)
             print(f"Order filled: {order_name(trade)} @ {trade['entry']}")
@@ -833,10 +864,10 @@ def hit_text(c):
 def tp_names(first, last):
     return f"TP{first}" if first == last else f"TP{first}-TP{last}"
 
-def process_trade(trade, minute_candles):
+def process_trade(trade, minute_candles, candles):
     """Announces new TPs / the final result. Returns True once the trade is closed."""
     global wins, losses, partials, net_r, old_record
-    if trade["filled_at"] is None and not check_fill(trade, minute_candles):
+    if trade["filled_at"] is None and not check_fill(trade, minute_candles, candles):
         return False
     start = replay_start(trade)
     walk  = [c for c in minute_candles if candle_ts(c) >= start]
@@ -913,7 +944,7 @@ def update_open_trades(candles):
         else:
             minute_candles = finished(minute_candles, 60)
             open_trades = [t for t in open_trades
-                           if t not in touched or not process_trade(t, minute_candles)]
+                           if t not in touched or not process_trade(t, minute_candles, candles)]
             touched = []
     # Orders that were touched but could not be checked yet are kept for the next check
     open_trades = [t for t in open_trades if t in touched or not order_expired(t, candles)]
@@ -1027,7 +1058,7 @@ def main():
                         now_ts - last_signal_time < 2700):
                     print("Same direction within 45min — skipping.")
                 else:
-                    trade = send_signal(sig)
+                    trade = send_signal(sig, candles_5m)
                     if trade:
                         open_trades.append(trade)
                         trades_today         += 1
